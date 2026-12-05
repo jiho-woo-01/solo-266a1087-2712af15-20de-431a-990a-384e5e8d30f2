@@ -55,22 +55,42 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 def create_app() -> FastAPI:
     dns_host = os.environ.get("AUTH_DNS_HOST", "127.0.0.1")
     dns_port = int(os.environ.get("AUTH_DNS_PORT", "5353"))
     auth_admin_url = os.environ.get("AUTH_ADMIN_URL", "http://127.0.0.1:8081")
     stale_window = _env_float("STALE_WINDOW_SECONDS", 30.0)
+    # Per-process cap on registered UDP transactions.  Cache hits bypass it.
+    max_pending_dns = max(1, _env_int("MAX_PENDING_DNS_TRANSACTIONS", 64))
+    # "wait" (queue until this call's deadline) or "busy" (fail immediately).
+    capacity_policy = os.environ.get("DNS_CAPACITY_POLICY", "wait").strip().lower()
+    if capacity_policy not in ("wait", "busy"):
+        logger.warning("invalid DNS_CAPACITY_POLICY=%r; using 'wait'", capacity_policy)
+        capacity_policy = "wait"
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         resolver = Resolver(dns_host=dns_host, dns_port=dns_port,
-                            stale_window_seconds=stale_window)
+                            stale_window_seconds=stale_window,
+                            max_pending_dns=max_pending_dns,
+                            capacity_policy=capacity_policy)
         await resolver.start()
         admin = AuthAdminClient(auth_admin_url)
         app.state.resolver = resolver
         app.state.admin = admin
-        logger.info("print-proxy ready: DNS=%s:%s admin=%s stale_window=%ss",
-                    dns_host, dns_port, auth_admin_url, stale_window)
+        logger.info(
+            "print-proxy ready: DNS=%s:%s admin=%s stale_window=%ss "
+            "max_pending_dns=%s policy=%s",
+            dns_host, dns_port, auth_admin_url, stale_window,
+            max_pending_dns, capacity_policy,
+        )
         try:
             yield
         finally:
@@ -82,7 +102,8 @@ def create_app() -> FastAPI:
         version="1.0.0",
         description=(
             "FastAPI + dnslib 的 A 记录查询代理：TTL 缓存、按调用超时、"
-            "30 秒陈旧回退、NXDOMAIN 清缓存与撤名纪元围栏。"
+            "30 秒陈旧回退、NXDOMAIN 清缓存、撤名纪元围栏，以及"
+            "可配置上限的 UDP 在途事务（满额回收超时事务 / 排队或立即繁忙）。"
         ),
         lifespan=lifespan,
     )
@@ -103,6 +124,8 @@ def create_app() -> FastAPI:
             "stale_window_seconds": stale_window,
             "authoritative_dns": f"{dns_host}:{dns_port}",
             "auth_admin": auth_admin_url,
+            "max_pending_dns_transactions": max_pending_dns,
+            "dns_capacity_policy": capacity_policy,
         }
 
     # ---------------------------------------------------------------- demo UI

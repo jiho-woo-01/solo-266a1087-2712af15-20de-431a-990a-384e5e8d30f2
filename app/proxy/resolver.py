@@ -3,7 +3,7 @@
 Semantics implemented here (see README for the requirement mapping):
 
 1. Fresh cache (``now < fetched_at + ttl``) answers immediately as
-   ``source="cache"`` — no DNS traffic.
+   ``source="cache"`` — no DNS traffic and no in-flight slot is consumed.
 2. Otherwise an A query is sent to the local authoritative UDP server.
 3. Each HTTP call has its own ``timeout`` and its own ``wait_for`` timer;
    concurrent calls therefore time out independently even though they share one
@@ -18,6 +18,10 @@ Semantics implemented here (see README for the requirement mapping):
    before that epoch change is a pre-revocation old answer: it is dropped in the
    reader (never cached) and, if the caller is still waiting, surfaced as
    ``result="revoked"`` rather than as addresses.
+8. The per-process count of registered UDP transactions is capped.  Waiting
+   for a slot and waiting for the reply share the same per-call deadline.  A
+   timed-out transaction may be reclaimed by a new query; only *reclaimed*
+   late replies are discarded (see :mod:`app.proxy.dns_client`).
 """
 
 from __future__ import annotations
@@ -32,7 +36,15 @@ from dataclasses import dataclass, field
 from dnslib import CLASS, QTYPE, DNSRecord
 
 from .cache import DnsCache
-from .dns_client import DnsUdpClient, PendingQuery
+from .dns_client import (
+    CAPACITY_POLICY_BUSY,
+    CAPACITY_POLICY_WAIT,
+    CAPACITY_POLICIES,
+    DEFAULT_MAX_PENDING,
+    DnsCapacityError,
+    DnsUdpClient,
+    PendingQuery,
+)
 from .epochs import RevocationRegistry
 from .validation import normalize_domain
 
@@ -46,6 +58,7 @@ RESULT_OK = "ok"
 RESULT_NXDOMAIN = "nxdomain"
 RESULT_TIMEOUT = "timeout"
 RESULT_REVOKED = "revoked"
+RESULT_BUSY = "busy"
 RESULT_ERROR = "error"
 
 
@@ -83,11 +96,22 @@ class Resolver:
         dns_host: str,
         dns_port: int,
         stale_window_seconds: float = 30.0,
+        max_pending_dns: int = DEFAULT_MAX_PENDING,
+        capacity_policy: str = CAPACITY_POLICY_WAIT,
     ) -> None:
         self.dns_host = dns_host
         self.dns_port = int(dns_port)
         self.cache = DnsCache(stale_window_seconds=stale_window_seconds)
         self.epochs = RevocationRegistry()
+        policy = str(capacity_policy).strip().lower()
+        if policy not in CAPACITY_POLICIES:
+            logger.warning("unknown DNS capacity policy %r; using %r",
+                           capacity_policy, CAPACITY_POLICY_WAIT)
+            policy = CAPACITY_POLICY_WAIT
+        self.max_pending_dns = int(max_pending_dns)
+        if self.max_pending_dns < 1:
+            raise ValueError("max_pending_dns must be >= 1")
+        self.capacity_policy = policy
         self.stats: dict[str, int] = {
             "http_queries": 0,
             "cache_hits": 0,
@@ -99,11 +123,14 @@ class Resolver:
             "fenced_drops": 0,
             "late_cache_refreshes": 0,
             "dns_errors": 0,
+            "capacity_busy": 0,
         }
         self._client = DnsUdpClient(
             server_host=dns_host,
             server_port=dns_port,
             on_packet=self._ingest,
+            max_pending=self.max_pending_dns,
+            capacity_policy=self.capacity_policy,
         )
 
     async def start(self) -> None:
@@ -125,6 +152,7 @@ class Resolver:
         return {
             "stats": dict(self.stats),
             "pending_dns_queries": self._client.pending_count,
+            "dns_capacity": self._client.capacity_snapshot(),
             "stale_window_seconds": self.cache.stale_window,
         }
 
@@ -161,60 +189,124 @@ class Resolver:
                 )
 
         # 2) Cache miss / expired / forced refresh -> ask the authoritative end.
+        #    Slot acquisition and the reply wait share this call's deadline.
+        deadline = started + timeout
         epoch_at_send = self.epochs.epoch(name)
-        pending = self._client.submit(name, epoch_at_send)
-
         try:
-            # shield: a timeout cancels only this wait, not the pending future,
-            # so the reader can still process the late reply below.
-            await asyncio.wait_for(asyncio.shield(pending.future), timeout)
-        except TimeoutError:
-            # Per-call timeout reached.  Only NOW may the stale window be used.
-            pending.timed_out = True
-            self.stats["call_timeouts"] += 1
-            stale = self.cache.get_stale(name, now=time.monotonic())
-            if stale is not None:
-                self.stats["stale_fallbacks"] += 1
-                stale_age = round(stale.stale_age(), 3)
-                logger.info(
-                    "%s call timed out after %.2fs; stale fallback age=%.3fs (window=%.0f)",
-                    name, timeout, stale_age, self.cache.stale_window,
+            pending = await self._client.acquire(name, epoch_at_send, deadline)
+        except DnsCapacityError as exc:
+            if exc.policy == CAPACITY_POLICY_BUSY:
+                self.stats["capacity_busy"] += 1
+                logger.warning(
+                    "%s rejected: all %s in-flight DNS slots are still awaited (%s)",
+                    name, self.max_pending_dns, exc,
                 )
                 return QueryOutcome(
                     domain=name,
-                    result=RESULT_OK,
-                    source=SOURCE_STALE_FALLBACK,
-                    answers=list(stale.addresses),
-                    reason="stale_after_timeout",
+                    result=RESULT_BUSY,
+                    source=None,
+                    answers=[],
+                    reason="dns_capacity_exhausted",
                     message=(
-                        f"本次查询等待 {timeout:.2f}s 超时；使用过期 "
-                        f"{stale_age:.1f}s（≤ {self.cache.stale_window:.0f}s）的缓存地址"
+                        f"代理 UDP 在途事务已达上限 {self.max_pending_dns}，且每一笔仍有"
+                        "调用在等待；立即返回繁忙，请稍后重试"
                     ),
                     timeout_seconds=timeout,
                     elapsed_seconds=elapsed(),
-                    ttl=stale.ttl,
-                    ttl_remaining_seconds=0.0,
-                    age_seconds=round(stale.age(), 3),
-                    stale_age_seconds=stale_age,
                     epoch=self.epochs.epoch(name),
                 )
-            return QueryOutcome(
-                domain=name,
-                result=RESULT_TIMEOUT,
-                source=None,
-                answers=[],
-                reason="dns_timeout",
-                message=(
-                    f"权威端在 {timeout:.2f}s 内未应答，且没有过期不超过 "
-                    f"{self.cache.stale_window:.0f}s 的缓存地址可回退"
+            # Wait-for-slot policy: the call's deadline expired while queuing.
+            self.stats["call_timeouts"] += 1
+            logger.warning(
+                "%s call deadline expired after %.3fs while waiting for a DNS slot "
+                "(table full at %s, all awaited)",
+                name, exc.waited_seconds, self.max_pending_dns,
+            )
+            return self._timeout_outcome(
+                name,
+                timeout,
+                elapsed,
+                reason="dns_capacity_timeout",
+                note=(
+                    f"在途事务已满（上限 {self.max_pending_dns}）且排队未在期限内拿到名额，"
+                    "本次查询期限已到；"
                 ),
-                timeout_seconds=timeout,
-                elapsed_seconds=elapsed(),
-                epoch=self.epochs.epoch(name),
+            )
+
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            # shield: a timeout cancels only this wait, not the pending future,
+            # so the reader can still process the late reply below.
+            await asyncio.wait_for(asyncio.shield(pending.future), remaining)
+        except TimeoutError:
+            # Per-call timeout reached.  Only NOW may the stale window be used.
+            self._client.mark_timed_out(pending)
+            self.stats["call_timeouts"] += 1
+            logger.info(
+                "%s call timed out after %.2fs (%.3fs of the deadline was spent "
+                "in the reply wait); its transaction stays reclaimable",
+                name, timeout, round(time.monotonic() - deadline, 3),
+            )
+            return self._timeout_outcome(
+                name,
+                timeout,
+                elapsed,
+                reason="dns_timeout",
+                note=f"权威端在 {timeout:.2f}s 内未应答，",
             )
 
         ingest = pending.future.result()  # set by _ingest
         return self._build_success_outcome(name, timeout, elapsed, ingest, epoch_at_send)
+
+    def _timeout_outcome(
+        self,
+        name: str,
+        timeout: float,
+        elapsed,
+        *,
+        reason: str,
+        note: str,
+    ) -> QueryOutcome:
+        """Apply the stale-fallback rule after *this call's* deadline expired."""
+        stale = self.cache.get_stale(name, now=time.monotonic())
+        if stale is not None:
+            self.stats["stale_fallbacks"] += 1
+            stale_age = round(stale.stale_age(), 3)
+            logger.info(
+                "%s call timed out after %.2fs; stale fallback age=%.3fs (window=%.0f)",
+                name, timeout, stale_age, self.cache.stale_window,
+            )
+            return QueryOutcome(
+                domain=name,
+                result=RESULT_OK,
+                source=SOURCE_STALE_FALLBACK,
+                answers=list(stale.addresses),
+                reason="stale_after_timeout",
+                message=(
+                    f"{note}使用过期 {stale_age:.1f}s（≤ {self.cache.stale_window:.0f}s）"
+                    "的缓存地址"
+                ),
+                timeout_seconds=timeout,
+                elapsed_seconds=elapsed(),
+                ttl=stale.ttl,
+                ttl_remaining_seconds=0.0,
+                age_seconds=round(stale.age(), 3),
+                stale_age_seconds=stale_age,
+                epoch=self.epochs.epoch(name),
+            )
+        return QueryOutcome(
+            domain=name,
+            result=RESULT_TIMEOUT,
+            source=None,
+            answers=[],
+            reason=reason,
+            message=(
+                f"{note}且没有过期不超过 {self.cache.stale_window:.0f}s 的缓存地址可回退"
+            ),
+            timeout_seconds=timeout,
+            elapsed_seconds=elapsed(),
+            epoch=self.epochs.epoch(name),
+        )
 
     # ------------------------------------------------------------ reply ingest
     def _ingest(self, pending: PendingQuery | None, message: DNSRecord) -> None:

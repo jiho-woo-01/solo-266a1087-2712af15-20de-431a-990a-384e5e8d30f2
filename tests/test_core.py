@@ -63,6 +63,7 @@ class FakeClient:
 
     def __init__(self) -> None:
         self.submitted: list[PendingQuery] = []
+        self.stats: dict[str, int] = {}
 
     def submit(self, domain: str, epoch: int) -> PendingQuery:
         loop = asyncio.get_running_loop()
@@ -75,6 +76,12 @@ class FakeClient:
         )
         self.submitted.append(pending)
         return pending
+
+    async def acquire(self, domain: str, epoch: int, deadline: float) -> PendingQuery:
+        return self.submit(domain, epoch)
+
+    def mark_timed_out(self, pending: PendingQuery) -> None:
+        pending.timed_out = True
 
 
 @pytest.fixture

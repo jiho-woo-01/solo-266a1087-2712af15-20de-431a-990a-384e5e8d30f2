@@ -104,9 +104,11 @@
         <button class="secondary" onclick="scenarioNormal()">✅ 正常查址 + 缓存命中</button>
         <button class="secondary" onclick="scenarioStale()">⏳ 超时回退 + 晚到刷新</button>
         <button class="danger" onclick="scenarioRevokeInFlight()">🚫 撤名时回包仍在途</button>
+        <button class="ghost" onclick="scenarioCapacity()">🧮 在途事务满额回收</button>
         <button class="ghost" onclick="clearLog()">清空日志</button>
       </div>
       <div class="hint">“撤名时回包仍在途”会：对 <code>revoke.inflight.campus.local</code> 发起 0.8s 超时查询（权威端延迟 2.2s 才回旧地址）→ 0.4s 时确认撤名 → 等待旧回包到达，验证它被纪元围栏丢弃、不入缓存；随后新查询得到 NXDOMAIN。</div>
+      <div class="hint">“在途事务满额回收”会占用 <code>MAX_PENDING_DNS_TRANSACTIONS</code> 个名额的超时事务 → 新查询回收最老的一笔 → 验证迟到旧回包被丢弃；未回收的超时事务晚到有效回包仍刷新缓存。上限在 <code>/healthz</code> 与 <code>/admin/cache</code> 的 <code>dns_capacity</code> 中可见。</div>
       <div class="log" id="log"></div>
     </div>
   </section>
@@ -225,11 +227,17 @@ async function loadCache() {
     $('cacheTable').innerHTML = `<table><thead><tr><th>域名</th><th>地址</th><th>TTL</th><th>年龄s</th><th>剩余TTL</th><th>状态</th><th>撤名纪元</th></tr></thead>
       <tbody>${rows || '<tr><td colspan=7 class="hint">缓存为空</td></tr>'}</tbody></table>`;
     const s = c.stats || {};
+    const dc = c.dns_capacity || {};
     const items = [
       ['查询总数', s.http_queries], ['缓存命中', s.cache_hits], ['权威应答', s.authoritative_answers],
       ['超时回退', s.stale_fallbacks], ['调用超时', s.call_timeouts], ['NXDOMAIN', s.nxdomains],
       ['围栏丢弃', s.fenced_drops], ['超时后晚到刷新', s.late_cache_refreshes],
       ['等待中被围栏', s.fenced_while_waiting], ['在途DNS', c.pending_dns_queries],
+      ['在途上限', dc.max_pending], ['容量策略', dc.policy],
+      ['回收超时事务', (dc.counters || {}).dns_slots_reclaimed],
+      ['回收后迟到丢弃', (dc.counters || {}).dns_reclaimed_late_drops],
+      ['排队等名额', (dc.counters || {}).dns_capacity_waits],
+      ['繁忙拒绝', s.capacity_busy],
     ];
     $('statsGrid').innerHTML = items.map(([k, v]) => `<div class="stat"><b>${v ?? 0}</b><span>${k}</span></div>`).join('');
   } catch (e) { $('cacheTable').innerHTML = `<div class="hint" style="color:var(--bad)">加载失败：${e}</div>`; }
@@ -368,6 +376,63 @@ async function scenarioRevokeInFlight() {
   log('清除该域名延迟后发起新查询（权威端现已撤名 → NXDOMAIN）…', 'info');
   const r = await api(`/v1/a/${d}?timeout=2`);
   log(`新查询结果：${r.result}/${r.source} reason=${r.reason} answers=[${r.answers.join(',') || '空'}]`, r.result === 'nxdomain' ? 'ok' : 'bad');
+  loadCache(); loadAuth();
+}
+
+async function scenarioCapacity() {
+  const h = await api('/healthz');
+  const capN = h.max_pending_dns_transactions;
+  const policy = h.dns_capacity_policy;
+  log(`【在途事务上限】cap=${capN} policy=${policy}；用 ${capN} 个延迟域名占满名额`, 'info');
+  const st = await api('/admin/auth/state');
+  if (st.stats.delayed_in_flight > 0) {
+    log(`注意：权威端还有 ${st.stats.delayed_in_flight} 个延迟包在途，本场景会在其自然完成后继续`, 'warn');
+  }
+  await api('/admin/auth/reset', { method: 'POST' });
+  await api('/admin/auth/delay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seconds: 0 }) });
+  const fill = [];
+  for (let i = 0; i < capN; i++) fill.push(`cap.slot${i}.campus.local`);
+  for (const [i, d] of fill.entries()) {
+    await api(`/admin/auth/domains/${d}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ addresses: [`10.80.0.${i + 1}`], ttl: 30, delay: 2.0 }) });
+    await api(`/admin/cache/${d}`, { method: 'DELETE' }).catch(() => {});
+  }
+  await api('/admin/auth/domains/cap.fresh.campus.local', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ addresses: ['10.81.0.1'], ttl: 30, delay: 0 }) });
+  await api('/admin/cache/cap.fresh.campus.local', { method: 'DELETE' }).catch(() => {});
+  log(`① 发起 ${capN} 个 timeout=0.3s 查询，权威端 2.0s 后才回 → 全部超时，名额占满但暂留`, 'info');
+  const rs = await Promise.all(fill.map(d => api(`/v1/a/${d}?timeout=0.3`)));
+  const c1 = await api('/admin/cache');
+  log(`  结果：${rs.filter(r => r.result === 'timeout').length}/${capN} 超时；pending=${c1.pending_dns_queries}/${c1.dns_capacity.max_pending}`, c1.pending_dns_queries === c1.dns_capacity.max_pending ? 'ok' : 'bad');
+  log('② 新查询需要回源 → 回收最老的超时事务，立即得到权威应答', 'info');
+  const r = await api('/v1/a/cap.fresh.campus.local?timeout=2');
+  const c2 = await api('/admin/cache');
+  const lastReclaimed = c2.dns_capacity.last_reclaimed;
+  log(`  结果 ${r.result}/${r.source} [${r.answers.join(',')}] 耗时=${r.elapsed_seconds}s；回收=${lastReclaimed ? lastReclaimed.domain + ' txid=' + lastReclaimed.txid : '无'}`, r.source === 'authoritative' ? 'ok' : 'bad');
+  log('③ 等待被回收事务的迟到旧回包（约 2s）到达 → 应被丢弃且不入缓存', 'dim');
+  for (let i = 0; i < 30; i++) {
+    const c = await api('/admin/cache');
+    if ((c.dns_capacity.counters.dns_reclaimed_late_drops || 0) >= 1) break;
+    await sleep(100);
+  }
+  const c3 = await api('/admin/cache');
+  const victimEntry = c3.entries.find(e => e.domain === lastReclaimed?.domain);
+  log(`  回收后迟到丢弃=${c3.dns_capacity.counters.dns_reclaimed_late_drops}；被回收域名缓存${victimEntry ? '存在（错误）' : '无条目'}`, c3.dns_capacity.counters.dns_reclaimed_late_drops >= 1 && !victimEntry ? 'ok' : 'bad');
+  log('④ 未回收的超时事务：晚到有效回包仍刷新缓存（cap.late.campus.local，TTL 已过期）', 'info');
+  await api('/admin/auth/domains/cap.late.campus.local', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ addresses: ['10.82.0.1'], ttl: 1, delay: 1.2 }) });
+  await api('/admin/cache/cap.late.campus.local', { method: 'DELETE' }).catch(() => {});
+  const baseLate = (await api('/admin/cache')).stats.late_cache_refreshes || 0;
+  await api('/v1/a/cap.late.campus.local?timeout=3');  // fresh with ttl=1
+  await sleep(1300);
+  await api('/v1/a/cap.late.campus.local?timeout=0.4');  // times out, entry retained
+  for (let i = 0; i < 30; i++) {
+    const c = await api('/admin/cache');
+    if ((c.stats.late_cache_refreshes || 0) > baseLate) break;
+    await sleep(100);
+  }
+  const r2 = await api('/v1/a/cap.late.campus.local?timeout=2');
+  log(`  再查：${r2.result}/${r2.source}（应为 cache 命中）`, r2.source === 'cache' ? 'ok' : 'bad');
   loadCache(); loadAuth();
 }
 

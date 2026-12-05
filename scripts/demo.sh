@@ -5,8 +5,16 @@
 # Usage:
 #   ./scripts/demo.sh curl      # walk through the API against an already running stack
 #                               # (default; PROXY_URL can override, e.g. http://localhost:8080)
+#                               # finishes with scripts/capacity_demo.py against the same proxy
 #   ./scripts/demo.sh docker    # docker compose up --build, wait healthy, then curl walkthrough
+#   ./scripts/demo.sh capacity  # only the in-flight transaction cap demo (existing stack)
 #   ./scripts/demo.sh selftest  # run scripts/selftest.py (boots its own local processes)
+#
+# In-flight cap demo: the proxy reads MAX_PENDING_DNS_TRANSACTIONS (default 64;
+# compose's default is 4) and DNS_CAPACITY_POLICY (wait|busy).  capacity_demo.py
+# fills every slot with timed-out calls, shows a new query reclaiming one,
+# the reclaimed transaction's late reply being dropped, and an un-reclaimed
+# timed-out call's late reply still refreshing the cache.  All via public APIs.
 #
 set -u
 
@@ -15,6 +23,17 @@ MODE="${1:-curl}"
 PROXY_URL="${PROXY_URL:-http://127.0.0.1:8080}"
 TMPDIR_RUN="$(mktemp -d -t pp-demo-XXXXXX)"
 trap 'rm -rf "$TMPDIR_RUN"' EXIT
+
+# Prefer the active venv if it has httpx, else fall back to python3.
+if [[ -n "${PYTHON:-}" ]]; then
+  SCRIPT_PY="$PYTHON"
+elif python3 -c 'import httpx' >/dev/null 2>&1; then
+  SCRIPT_PY="python3"
+elif [[ -x "$ROOT/.venv/bin/python" ]] && "$ROOT/.venv/bin/python" -c 'import httpx' >/dev/null 2>&1; then
+  SCRIPT_PY="$ROOT/.venv/bin/python"
+else
+  SCRIPT_PY="python3"
+fi
 
 c() { curl -sS --max-time 30 "$@"; }
 pp() { python3 -m json.tool 2>/dev/null || cat; }
@@ -96,6 +115,9 @@ sys.exit(0 if d.get("stats",{}).get("late_cache_refreshes",0) >= 1 else 1)' \
   c "$base/admin/cache" | pp
   c "$base/admin/auth/state" | pp
 
+  step "7. UDP 在途事务上限：满额回收 + 迟到回包丢弃（现有查询/缓存 API）"
+  "$SCRIPT_PY" "$ROOT/scripts/capacity_demo.py" --base "$base" || warn "capacity demo 未全部通过（见上方 FAIL）"
+
   ok "curl 演示完成。也可打开浏览器访问 $base/demo 使用交互式页面。"
 }
 
@@ -118,6 +140,11 @@ case "$MODE" in
     PYTHON_BIN="${PYTHON:-python3}"
     cd "$ROOT"
     exec "$PYTHON_BIN" scripts/selftest.py
+    ;;
+  capacity)
+    wait_proxy "$PROXY_URL"
+    cd "$ROOT"
+    exec "$SCRIPT_PY" scripts/capacity_demo.py --base "$PROXY_URL"
     ;;
   *)
     echo "unknown mode: $MODE (expected curl|docker|selftest)" >&2

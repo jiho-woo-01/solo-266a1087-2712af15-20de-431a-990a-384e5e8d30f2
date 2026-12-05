@@ -47,6 +47,12 @@ services:
       AUTH_DNS_PORT: "5353"
       AUTH_ADMIN_URL: "http://auth-dns:8081"
       STALE_WINDOW_SECONDS: "30"
+      # Per-process cap on simultaneously registered UDP transactions.
+      # Cache hits never consume a slot.  When full: a transaction whose caller
+      # already timed out is reclaimed; otherwise queue (wait) until this call's
+      # own deadline, or with "busy" fail immediately.
+      MAX_PENDING_DNS_TRANSACTIONS: "${MAX_PENDING_DNS_TRANSACTIONS:-4}"
+      DNS_CAPACITY_POLICY: "${DNS_CAPACITY_POLICY:-wait}"
       LOG_LEVEL: "INFO"
     ports:
       - "8080:8080"

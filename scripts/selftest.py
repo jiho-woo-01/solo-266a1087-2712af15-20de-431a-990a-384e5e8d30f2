@@ -19,7 +19,14 @@ Then exercises, with real UDP packets and real HTTP:
   9. revocation while a delayed old answer is in flight:
        - timed-out caller never gets the old address and it is never cached;
        - still-waiting caller receives a `revoked` failure, not addresses;
- 10. input validation and the demo page.
+ 10. input validation and the demo page;
+ 11. in-flight UDP transaction cap (dedicated proxy processes with cap=1):
+       - full table + timed-out transaction -> reclaimed for a new query;
+       - reclaimed transaction's late reply is dropped and never cached;
+       - non-reclaimed late reply still refreshes the cache;
+       - a cache hit needs no slot even while the table is full;
+       - queueing for a slot shares the call deadline;
+       - "busy" policy fails immediately instead of queueing.
 
 Usage:  python scripts/selftest.py
 Exit code is 0 only when every check passes.  A JSON report is written to
@@ -180,6 +187,38 @@ async def main() -> int:
         stdout=open(proxy_log, "wb"), stderr=subprocess.STDOUT,
     )
 
+    # Dedicated capacity-limited proxies (same authoritative server).
+    cap_port = free_tcp_port()
+    busy_port = free_tcp_port()
+    cap_log = log_dir / "proxy-cap.log"
+    busy_log = log_dir / "proxy-busy.log"
+    cap_env = proxy_env.copy()
+    cap_env.update({
+        "MAX_PENDING_DNS_TRANSACTIONS": "1",
+        "DNS_CAPACITY_POLICY": "wait",
+        "LOG_LEVEL": "INFO",
+    })
+    busy_env = proxy_env.copy()
+    busy_env.update({
+        "MAX_PENDING_DNS_TRANSACTIONS": "1",
+        "DNS_CAPACITY_POLICY": "busy",
+        "LOG_LEVEL": "INFO",
+    })
+    cap_proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.proxy.main:app",
+         "--host", "127.0.0.1", "--port", str(cap_port)],
+        cwd=str(ROOT), env=cap_env,
+        stdout=open(cap_log, "wb"), stderr=subprocess.STDOUT,
+    )
+    busy_proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.proxy.main:app",
+         "--host", "127.0.0.1", "--port", str(busy_port)],
+        cwd=str(ROOT), env=busy_env,
+        stdout=open(busy_log, "wb"), stderr=subprocess.STDOUT,
+    )
+    print(f"== capacity proxies: wait-policy :{cap_port} (cap=1), "
+          f"busy-policy :{busy_port} (cap=1)")
+
     try:
         if not await wait_http_ok(f"http://127.0.0.1:{auth_admin_port}/admin/health"):
             print("!! authoritative admin did not start. auth log tail:\n" + tail(auth_log))
@@ -187,6 +226,12 @@ async def main() -> int:
         if not await wait_http_ok(f"http://127.0.0.1:{proxy_port}/healthz"):
             print("!! proxy did not start. proxy log tail:\n" + tail(proxy_log))
             print("---- auth log ----\n" + tail(auth_log))
+            return 2
+        if not await wait_http_ok(f"http://127.0.0.1:{cap_port}/healthz"):
+            print("!! capacity proxy did not start. log tail:\n" + tail(cap_log))
+            return 2
+        if not await wait_http_ok(f"http://127.0.0.1:{busy_port}/healthz"):
+            print("!! busy proxy did not start. log tail:\n" + tail(busy_log))
             return 2
         print("== both services healthy\n")
 
@@ -544,23 +589,297 @@ async def main() -> int:
                       r.status_code == 200 and "园区打印代理" in r.text,
                       f"status={r.status_code} bytes={len(r.content)}")
 
+            # ----------------------- 11. in-flight transaction cap (real procs)
+            print("\n[11] in-flight UDP transaction cap (cap=1 proxies)")
+            await capacity_scenarios(rec, client, cap_port, busy_port)
+
     finally:
-        print("\n== shutting down services")
-        for proc in (proxy_proc, auth_proc):
-            proc.terminate()
-        deadline = time.monotonic() + 8
-        for proc in (proxy_proc, auth_proc):
-            remaining = max(0.1, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        _shutdown((busy_proc, cap_proc, proxy_proc, auth_proc))
         print(f"== logs preserved at {log_dir}")
 
+    return _write_report(
+        rec,
+        {"dns_udp": dns_port, "auth_admin": auth_admin_port,
+         "proxy": proxy_port, "capacity_proxy": cap_port, "busy_proxy": busy_port},
+        log_dir,
+    )
+
+
+async def capacity_scenarios(rec: Recorder, client, cap_port: int, busy_port: int) -> None:
+    """Exercise the per-process UDP transaction cap against real processes.
+
+    ``client`` talks to the main proxy (used to seed the zone); the cap=1
+    proxies are addressed directly so their in-flight tables are isolated.
+    """
+
+    async def seed(name: str, ips: list[str], ttl: int, delay: float) -> None:
+        await client.put(f"/admin/auth/domains/{name}",
+                         json={"addresses": ips, "ttl": ttl, "delay": delay})
+
+    async def cache_json(port: int) -> dict[str, Any]:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as c:
+            return (await c.get("/admin/cache")).json()
+
+    async def wait_stat(port: int, key: str, minimum: int, timeout: float = 4.0) -> dict[str, Any] | None:
+        deadline = time.monotonic() + timeout
+        payload = None
+        while time.monotonic() < deadline:
+            payload = await cache_json(port)
+            if payload.get("stats", {}).get(key, 0) >= minimum:
+                return payload
+            await asyncio.sleep(0.1)
+        return payload
+
+    # Probe: a cap=1 proxy with an idle table must still answer normally.
+    r = await asyncio.to_thread(
+        lambda: httpx.get(f"http://127.0.0.1:{cap_port}/healthz", timeout=3)
+    )
+    health = r.json()
+    rec.check(
+        "限流代理 /healthz 暴露上限与策略",
+        health.get("max_pending_dns_transactions") == 1
+        and health.get("dns_capacity_policy") == "wait",
+        json.dumps({k: health.get(k) for k in
+                    ("max_pending_dns_transactions", "dns_capacity_policy")},
+                   ensure_ascii=False),
+    )
+
+    # ---- scenario A: table holds a timed-out transaction; new query reclaims it
+    d_old = "cap.old.campus.local"
+    d_new = "cap.new.campus.local"
+    d_late = "cap.late.campus.local"
+    await seed(d_old, ["10.70.0.1"], 60, 2.0)
+    await seed(d_new, ["10.70.0.2"], 60, 0.0)
+    await seed(d_late, ["10.71.0.5"], 1, 1.2)  # used for the non-reclaimed case
+
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{cap_port}", timeout=10.0) as cap:
+        rec.check(
+            "限流代理冷启动缓存为空",
+            (await cap.get("/admin/cache")).json()["entries"] == [],
+            "expected empty cache",
+        )
+
+        # 1) occupy the only slot with a query whose caller times out at 0.3s
+        t0 = time.monotonic()
+        old_resp = await cap.get(f"/v1/a/{d_old}", params={"timeout": 0.3})
+        old_dt = time.monotonic() - t0
+        old_j = old_resp.json()
+        rec.check(
+            "A1 单槽被超时查询占用：0.3s 超时返回 timeout、无地址",
+            old_j.get("result") == "timeout" and old_j.get("answers") == []
+            and old_dt < 0.8,
+            json.dumps({k: old_j.get(k) for k in ("result", "reason", "answers", "elapsed_seconds")},
+                       ensure_ascii=False),
+        )
+        payload = await cache_json(cap_port)
+        rec.check(
+            "A2 超时后该事务暂留（未回收）：pending=1",
+            payload.get("pending_dns_queries") == 1
+            and payload.get("dns_capacity", {}).get("pending") == 1,
+            f"pending_dns_queries={payload.get('pending_dns_queries')}",
+        )
+
+        # 2) the next query needs upstream -> must reclaim the timed-out slot
+        t0 = time.monotonic()
+        new_resp = await cap.get(f"/v1/a/{d_new}", params={"timeout": 2})
+        new_dt = time.monotonic() - t0
+        new_j = new_resp.json()
+        rec.check(
+            "A3 新查询回收超时事务后获得名额并得到权威应答",
+            new_j.get("result") == "ok" and new_j.get("source") == "authoritative"
+            and new_j.get("answers") == ["10.70.0.2"],
+            json.dumps({k: new_j.get(k) for k in ("result", "source", "answers", "elapsed_seconds")},
+                       ensure_ascii=False),
+        )
+        rec.check("A4 回收未引入可见延迟（<0.5s）", new_dt < 0.5, f"wall={new_dt:.3f}s")
+        payload = await cache_json(cap_port)
+        cap_state = payload.get("dns_capacity", {})
+        rec.check(
+            "A5 回收计数 +1，last_reclaimed 指向旧事务",
+            cap_state.get("counters", {}).get("dns_slots_reclaimed") == 1
+            and (cap_state.get("last_reclaimed") or {}).get("domain") == d_old,
+            json.dumps(cap_state, ensure_ascii=False),
+        )
+
+        # 3) the reclaimed transaction's late old reply must be discarded
+        countdown = 4.0
+        payload = await wait_stat(cap_port, "dns_reclaimed_late_drops", 1, timeout=3.5)
+        ok_dropped = payload is not None and \
+            payload.get("dns_capacity", {}).get("counters", {}).get(
+                "dns_reclaimed_late_drops", 0) >= 1
+        rec.check(
+            "A6 被回收事务的迟到回包被丢弃（计数 dns_reclaimed_late_drops≥1）",
+            ok_dropped,
+            json.dumps(payload.get("dns_capacity", {}) if payload else "no payload",
+                       ensure_ascii=False),
+        )
+        entry = next((e for e in (payload or {}).get("entries", [])
+                      if e["domain"] == d_old), None)
+        rec.check(
+            "A7 迟到旧地址未写入缓存，且未计入晚到刷新",
+            entry is None
+            and payload.get("stats", {}).get("late_cache_refreshes") == 0
+            and payload.get("stats", {}).get("authoritative_answers") >= 1,
+            f"entry={'present' if entry else 'absent'} "
+            f"late_cache_refreshes={payload.get('stats', {}).get('late_cache_refreshes')}",
+        )
+
+        # ---- scenario B: under capacity a timed-out transaction is NOT reclaimed
+        await cap.delete(f"/admin/cache/{d_late}")
+        r = await cap.get(f"/v1/a/{d_late}", params={"timeout": 0.35})
+        late_j = r.json()
+        rec.check(
+            "B1 未满额时不回收：超时调用返回 timeout（TTL=1 已过期，无陈旧可回退）",
+            late_j.get("result") == "timeout",
+            json.dumps({k: late_j.get(k) for k in ("result", "reason", "source", "answers")},
+                       ensure_ascii=False),
+        )
+        payload = await cache_json(cap_port)
+        rec.check(
+            "B2 超时事务仍保留在途（未回收，等待迟到回包刷新缓存）",
+            payload.get("pending_dns_queries") == 1
+            and payload.get("dns_capacity", {}).get("pending") == 1,
+            f"pending={payload.get('pending_dns_queries')}",
+        )
+        payload = await wait_stat(cap_port, "late_cache_refreshes", 1, timeout=4.0)
+        entry = next((e for e in (payload or {}).get("entries", [])
+                      if e["domain"] == d_late), None)
+        rec.check(
+            "B3 未回收事务的迟到有效回包仍刷新缓存（late_cache_refreshes≥1）",
+            entry is not None and entry["addresses"] == ["10.71.0.5"]
+            and payload.get("stats", {}).get("late_cache_refreshes", 0) >= 1,
+            json.dumps(entry, ensure_ascii=False) if entry else "not cached",
+        )
+        r = await cap.get(f"/v1/a/{d_late}", params={"timeout": 2})
+        rec.check(
+            "B4 刷新后查询直接命中 cache（未占用新事务）",
+            r.json().get("source") == "cache",
+            f"source={r.json().get('source')}",
+        )
+
+        # ---- scenario C: cache hits need no slot even when the table is full
+        await seed(d_old, ["10.70.0.1"], 60, 5.0)
+        busy_task = asyncio.create_task(cap.get(f"/v1/a/{d_old}", params={"timeout": 0.3}))
+        await asyncio.sleep(0.15)
+        payload = await cache_json(cap_port)
+        rec.check("C1 表满（1/1）", payload.get("pending_dns_queries") == 1,
+                  f"pending={payload.get('pending_dns_queries')}")
+        before_q = (await client.get("/admin/auth/state")).json()["stats"]["queries_received"]
+        t0 = time.monotonic()
+        hit = await cap.get(f"/v1/a/{d_late}", params={"timeout": 0.3})
+        hit_dt = time.monotonic() - t0
+        rec.check(
+            "C2 表满时缓存直答仍成功且不占位",
+            hit.json().get("source") == "cache" and hit_dt < 0.2,
+            f"source={hit.json().get('source')} wall={hit_dt:.3f}s",
+        )
+        await busy_task
+        after_q = (await client.get("/admin/auth/state")).json()["stats"]["queries_received"]
+        rec.check(
+            "C3 缓存直答没有产生权威查询",
+            after_q == before_q,
+            f"auth queries {before_q}->{after_q}",
+        )
+
+        # ---- scenario D: wait policy queues no longer than this call's deadline
+        await seed(d_old, ["10.70.0.1"], 60, 0.8)
+        await cap.delete(f"/admin/cache/{d_old}")
+        hold_task = asyncio.create_task(
+            cap.get(f"/v1/a/{d_old}", params={"timeout": 3})
+        )
+        await asyncio.sleep(0.15)
+        payload = await cache_json(cap_port)
+        rec.check(
+            "D1 占用名额的调用仍在等待（其事务不可回收）",
+            payload.get("pending_dns_queries") == 1 and not hold_task.done(),
+            f"pending={payload.get('pending_dns_queries')}",
+        )
+        await seed(d_new, ["10.70.0.2"], 60, 3.0)
+        await cap.delete(f"/admin/cache/{d_new}")
+        t0 = time.monotonic()
+        queued = await cap.get(f"/v1/a/{d_new}", params={"timeout": 0.3})
+        queued_dt = time.monotonic() - t0
+        payload = await cache_json(cap_port)
+        rec.check(
+            "D2 满额且所有事务仍有调用在等时，排队共用本次期限：0.3s 内返回 timeout",
+            queued.json().get("result") == "timeout"
+            and queued.json().get("reason") == "dns_capacity_timeout"
+            and 0.25 <= queued_dt < 0.9,
+            json.dumps({k: queued.json().get(k) for k in ("result", "reason", "message")},
+                       ensure_ascii=False) + f" wall={queued_dt:.3f}s",
+        )
+        rec.check(
+            "D3 排队等待计数增长，且没有因此新增在途事务",
+            payload.get("dns_capacity", {}).get("counters", {}).get("dns_capacity_waits", 0) >= 1
+            and payload.get("pending_dns_queries") == 1,
+            f"capacity_waits="
+            f"{payload.get('dns_capacity', {}).get('counters', {}).get('dns_capacity_waits')} "
+            f"pending={payload.get('pending_dns_queries')}",
+        )
+        held = (await hold_task).json()
+        rec.check(
+            "D4 原等待中的查询按时得到权威应答，名额自动释放",
+            held.get("result") == "ok" and held.get("answers") == ["10.70.0.1"]
+            and (await cache_json(cap_port)).get("pending_dns_queries") == 0,
+            f"result={held.get('result')} answers={held.get('answers')}",
+        )
+
+        # ---- scenario E: busy policy rejects immediately (no queue, no reclaim)
+        await seed("cap.busy1.campus.local", ["10.72.0.1"], 60, 3.0)
+        await seed("cap.busy2.campus.local", ["10.72.0.2"], 60, 3.0)
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{busy_port}", timeout=10.0) as busy:
+            hold_task = asyncio.create_task(
+                busy.get("/v1/a/cap.busy1.campus.local", params={"timeout": 5})
+            )
+            await asyncio.sleep(0.2)
+            t0 = time.monotonic()
+            rejected = await busy.get("/v1/a/cap.busy2.campus.local", params={"timeout": 2})
+            rej_dt = time.monotonic() - t0
+            rej = rejected.json()
+            rec.check(
+                "E1 busy 策略：满额且所有事务仍在等 → 立即 result=busy",
+                rej.get("result") == "busy" and rej.get("reason") == "dns_capacity_exhausted"
+                and rej.get("answers") == [] and rej.get("source") is None,
+                json.dumps(rej, ensure_ascii=False),
+            )
+            rec.check("E2 busy 立即返回（<0.1s，未排队）", rej_dt < 0.1, f"wall={rej_dt:.3f}s")
+            held = (await hold_task).json()
+            rec.check(
+                "E3 占用名额的慢查询照常拿到权威应答",
+                held.get("result") == "ok" and held.get("answers") == ["10.72.0.1"],
+                f"result={held.get('result')} answers={held.get('answers')}",
+            )
+            payload = await cache_json(busy_port)
+            rec.check(
+                "E4 busy 拒绝计数 +1",
+                payload.get("stats", {}).get("capacity_busy", 0) == 1
+                and payload.get("dns_capacity", {}).get("policy") == "busy",
+                f"capacity_busy={payload.get('stats', {}).get('capacity_busy')}",
+            )
+
+    # Keep the authoritative zone tidy for any later manual demo run.
+    await seed(d_old, ["10.70.0.1"], 60, 0.0)
+    await seed(d_new, ["10.70.0.2"], 60, 0.0)
+
+def _shutdown(procs: tuple[subprocess.Popen, ...]) -> None:
+    print("\n== shutting down services")
+    for proc in procs:
+        proc.terminate()
+    deadline = time.monotonic() + 8
+    for proc in procs:
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    print("== services stopped")
+
+
+def _write_report(rec: Recorder, ports: dict[str, int], log_dir: Path) -> int:
     report = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "python": sys.version.split()[0],
-        "ports": {"dns_udp": dns_port, "auth_admin": auth_admin_port, "proxy": proxy_port},
+        "ports": ports,
         "log_dir": str(log_dir),
         "passed": rec.passed,
         "failed": rec.failed,

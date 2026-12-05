@@ -24,6 +24,8 @@ def test_healthz_reports_service():
         body = r.json()
         assert body["status"] == "ok"
         assert body["stale_window_seconds"] == 30
+        assert body["max_pending_dns_transactions"] >= 1
+        assert body["dns_capacity_policy"] in {"wait", "busy"}
 
 
 def test_demo_page_served():
@@ -32,6 +34,7 @@ def test_demo_page_served():
         assert r.status_code == 200
         assert "园区打印代理" in r.text
         assert "scenarioRevokeInFlight" in r.text
+        assert "scenarioCapacity" in r.text
 
 
 def test_query_validation_errors():
@@ -54,3 +57,9 @@ def test_cache_admin_endpoint_shape():
         assert "entries" in body and "epochs" in body and "stats" in body
         assert body["entries"] == []
         assert body["stats"]["http_queries"] == 0
+        cap = body["dns_capacity"]
+        assert cap["max_pending"] >= 1
+        assert cap["pending"] == 0
+        assert cap["policy"] in {"wait", "busy"}
+        assert cap["counters"]["dns_slots_reclaimed"] == 0
+        assert body["stats"]["capacity_busy"] == 0

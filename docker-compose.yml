@@ -1,0 +1,66 @@
+services:
+  auth-dns:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: campus-print-dns-auth:latest
+    container_name: campus-print-auth-dns
+    command: ["python", "-m", "app.auth_dns.server"]
+    environment:
+      DNS_HOST: "0.0.0.0"
+      DNS_PORT: "5353"
+      ADMIN_HOST: "0.0.0.0"
+      ADMIN_PORT: "8081"
+      ZONE_FILE: "/app/examples/zone.json"
+      DEFAULT_DELAY: "0"
+      # When revocation happens on this admin plane, notify the proxy so its
+      # revocation-generation fence is established immediately.
+      PROXY_INTERNAL_URL: "http://print-proxy:8080"
+      LOG_LEVEL: "INFO"
+    ports:
+      # Host-side 15353 -> container 5353/udp for direct `dig @localhost -p 15353`.
+      - "15353:5353/udp"
+      - "8081:8081"
+    volumes:
+      - ./examples/zone.json:/app/examples/zone.json:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/admin/health', timeout=3).status == 200 else 1)"
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped
+
+  print-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: campus-print-dns-proxy:latest
+    container_name: campus-print-proxy
+    command: ["uvicorn", "app.proxy.main:app", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      AUTH_DNS_HOST: "auth-dns"
+      AUTH_DNS_PORT: "5353"
+      AUTH_ADMIN_URL: "http://auth-dns:8081"
+      STALE_WINDOW_SECONDS: "30"
+      LOG_LEVEL: "INFO"
+    ports:
+      - "8080:8080"
+    depends_on:
+      auth-dns:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped

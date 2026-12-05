@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>园区打印代理 · DNS A 记录查询演示</title>
+<style>
+  :root {
+    --bg: #0f1420; --panel: #182032; --panel2: #1f2a42; --line: #2c3a58;
+    --text: #e8edf7; --muted: #9aa7c2; --accent: #5b8cff; --ok: #34d399;
+    --warn: #fbbf24; --bad: #f87171; --purple: #c084fc; --cyan: #22d3ee;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: radial-gradient(1200px 600px at 80% -10%, #1c2942 0%, var(--bg) 55%); color: var(--text); }
+  header { padding: 22px 28px 14px; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  header h1 { font-size: 20px; margin: 0; letter-spacing: .5px; }
+  header .sub { color: var(--muted); font-size: 13px; width: 100%; }
+  .pill { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel2); }
+  .pill.ok { color: var(--ok); border-color: rgba(52,211,153,.4); }
+  .pill.bad { color: var(--bad); border-color: rgba(248,113,113,.4); }
+  main { display: grid; grid-template-columns: 1.05fr .95fr; gap: 18px; padding: 18px 28px 40px; max-width: 1440px; margin: 0 auto; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; margin-bottom: 18px; }
+  .card h2 { font-size: 15px; margin: 0 0 12px; display: flex; align-items: center; gap: 8px; }
+  .card h2 .tag { font-size: 11px; color: var(--muted); font-weight: 400; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input, select { width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--line);
+                  background: var(--bg); color: var(--text); font-size: 14px; font-family: var(--mono); }
+  input[type=checkbox] { width: auto; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
+  .row > div { flex: 1; min-width: 120px; }
+  .check { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text); padding-bottom: 10px; }
+  button { cursor: pointer; border: 1px solid transparent; border-radius: 9px; padding: 9px 16px; font-size: 13.5px;
+           background: var(--accent); color: white; font-weight: 600; transition: transform .05s, opacity .2s; }
+  button:hover { opacity: .92; } button:active { transform: translateY(1px); }
+  button.secondary { background: var(--panel2); border-color: var(--line); color: var(--text); }
+  button.danger { background: #7f1d1d; } button.ghost { background: transparent; border-color: var(--line); color: var(--muted); }
+  button:disabled { opacity: .5; cursor: wait; }
+  .btnrow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  pre.result { background: #0b101c; border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+               font-family: var(--mono); font-size: 12.5px; line-height: 1.55; overflow: auto; max-height: 420px; margin: 12px 0 0; white-space: pre-wrap; word-break: break-all; }
+  .badge { display: inline-block; font-size: 11.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px; margin-right: 8px; }
+  .b-authoritative { background: rgba(91,140,255,.18); color: #9db8ff; border: 1px solid rgba(91,140,255,.5); }
+  .b-cache { background: rgba(52,211,153,.15); color: var(--ok); border: 1px solid rgba(52,211,153,.45); }
+  .b-stale_fallback { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid rgba(251,191,36,.45); }
+  .b-timeout, .b-nxdomain, .b-revoked, .b-error { background: rgba(248,113,113,.14); color: var(--bad); border: 1px solid rgba(248,113,113,.45); }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  td.mono, .mono { font-family: var(--mono); }
+  .log { background: #0b101c; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; height: 300px;
+         overflow-y: auto; font-family: var(--mono); font-size: 12px; line-height: 1.6; }
+  .log .t { color: #5c6b8c; } .log .ok { color: var(--ok); } .log .warn { color: var(--warn); }
+  .log .bad { color: var(--bad); } .log .info { color: var(--cyan); } .log .dim { color: var(--muted); }
+  .hint { font-size: 12px; color: var(--muted); line-height: 1.6; margin-top: 8px; }
+  .statgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+  .stat { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  .stat b { display: block; font-size: 18px; font-family: var(--mono); }
+  .stat span { font-size: 11px; color: var(--muted); }
+  .flash { animation: flash 1.2s ease; } @keyframes flash { 0% { box-shadow: 0 0 0 2px var(--accent);} 100% { box-shadow: none; } }
+  .spinner { display:inline-block; width:12px; height:12px; border:2px solid rgba(255,255,255,.3); border-top-color:#fff; border-radius:50%; animation: spin .7s linear infinite; vertical-align:-1px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🖨️ 园区打印代理 · DNS A 记录查询</h1>
+  <span class="pill" id="proxyHealth">代理检测中…</span>
+  <span class="pill" id="authHealth">权威端检测中…</span>
+  <span class="pill">FastAPI + dnslib · UDP 权威端 · TTL 缓存 / 30s 陈旧回退 / 撤名围栏</span>
+  <div class="sub">查询接口：<code>GET /v1/a/{domain}?timeout=秒</code> 与 <code>POST /v1/query</code>。来源标记：<b style="color:#9db8ff">authoritative 权威应答</b> · <b style="color:var(--ok)">cache 缓存命中</b> · <b style="color:var(--warn)">stale_fallback 超时回退</b></div>
+</header>
+
+<main>
+  <section>
+    <div class="card">
+      <h2>① 发起 A 记录查询 <span class="tag">最长等候时间由本次调用给定，并发各自计时</span></h2>
+      <div class="row">
+        <div style="flex:2">
+          <label>域名 domain</label>
+          <input id="domain" value="print.campus.local" spellcheck="false">
+        </div>
+        <div>
+          <label>timeout（秒）</label>
+          <input id="timeout" type="number" value="2" min="0.05" max="30" step="0.1">
+        </div>
+        <div class="check"><input type="checkbox" id="refresh"><label for="refresh" style="margin:0">强制刷新</label></div>
+      </div>
+      <div class="btnrow">
+        <button id="queryBtn" onclick="doQuery()">查询 A 记录</button>
+        <button class="secondary" onclick="doQuery('print.campus.local', 2)">正常查址</button>
+        <button class="secondary" onclick="doQuery('print.campus.local', 2)">再查一次（应缓存命中）</button>
+      </div>
+      <div id="resultHead" style="margin-top:14px"></div>
+      <pre class="result" id="result">// 结果将显示在这里</pre>
+    </div>
+
+    <div class="card">
+      <h2>② 一键场景演示 <span class="tag">自动编排延迟应答、超时回退与撤名在途</span></h2>
+      <div class="btnrow">
+        <button onclick="scenarioSeed()">🌱 初始化演示区</button>
+        <button class="secondary" onclick="scenarioNormal()">✅ 正常查址 + 缓存命中</button>
+        <button class="secondary" onclick="scenarioStale()">⏳ 超时回退 + 晚到刷新</button>
+        <button class="danger" onclick="scenarioRevokeInFlight()">🚫 撤名时回包仍在途</button>
+        <button class="ghost" onclick="clearLog()">清空日志</button>
+      </div>
+      <div class="hint">“撤名时回包仍在途”会：对 <code>revoke.inflight.campus.local</code> 发起 0.8s 超时查询（权威端延迟 2.2s 才回旧地址）→ 0.4s 时确认撤名 → 等待旧回包到达，验证它被纪元围栏丢弃、不入缓存；随后新查询得到 NXDOMAIN。</div>
+      <div class="log" id="log"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>③ 代理缓存与计数 <button class="ghost" style="padding:4px 10px;font-size:12px" onclick="loadCache()">刷新</button></h2>
+      <div id="cacheTable"><div class="hint">点击“刷新”加载 <code>GET /admin/cache</code></div></div>
+      <div class="statgrid" id="statsGrid"></div>
+    </div>
+
+    <div class="card">
+      <h2>④ 权威端区状态 <button class="ghost" style="padding:4px 10px;font-size:12px" onclick="loadAuth()">刷新</button></h2>
+      <div id="authTable"><div class="hint">通过代理透传 <code>GET /admin/auth/state</code></div></div>
+    </div>
+
+    <div class="card">
+      <h2>⑤ 控制权威端 <span class="tag">延迟应答 / 增改域名 / 撤名</span></h2>
+      <label>域名</label>
+      <input id="ctlDomain" value="demo.print.local" spellcheck="false">
+      <div class="row">
+        <div style="flex:2"><label>A 记录（逗号分隔）</label><input id="ctlIps" value="10.99.0.8,10.99.0.9"></div>
+        <div><label>TTL（秒）</label><input id="ctlTtl" type="number" value="60" min="0"></div>
+        <div><label>延迟（秒）</label><input id="ctlDelay" type="number" value="0" min="0" max="300" step="0.1"></div>
+      </div>
+      <div class="btnrow">
+        <button class="secondary" onclick="ctlUpsert()">写入 / 更新域名</button>
+        <button class="secondary" onclick="ctlDelayOnly()">仅设置延迟</button>
+        <button class="danger" onclick="ctlRevokeCoordinated()">协同撤名（代理围栏）</button>
+        <button class="ghost" onclick="ctlRevokeAuthOnly()">仅权威撤名</button>
+      </div>
+      <div class="hint">“协同撤名”调用代理 <code>/admin/revoke/{域}</code>：先让权威端撤名，再递增代理撤名纪元并清缓存；撤名前发出的在途旧回包将被丢弃。</div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+function log(msg, cls='') {
+  const box = $('log');
+  const line = document.createElement('div');
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(Date.now() % 1000).padStart(3, '0');
+  line.innerHTML = `<span class="t">[${t}]</span> <span class="${cls}">${msg}</span>`;
+  box.appendChild(line); box.scrollTop = box.scrollHeight;
+}
+function clearLog() { $('log').innerHTML = ''; }
+
+function badgeFor(r) {
+  if (r.result === 'ok' && r.source) return `<span class="badge b-${r.source}">${sourceLabel(r.source)}</span>`;
+  const map = { nxdomain: ['b-nxdomain', 'NXDOMAIN'], timeout: ['b-timeout', '超时'],
+                 revoked: ['b-revoked', '已撤名围栏'], error: ['b-error', '错误'] };
+  const [cls, txt] = map[r.result] || ['b-error', r.result];
+  return `<span class="badge ${cls}">${txt}</span>`;
+}
+function sourceLabel(s) {
+  return ({ authoritative: '权威应答 authoritative', cache: '缓存命中 cache',
+            stale_fallback: '超时回退 stale_fallback' })[s] || s;
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = { detail: await res.text() }; }
+  if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+  return data;
+}
+
+async function doQuery(domain, timeout) {
+  const d = domain || $('domain').value.trim();
+  const t = timeout ?? parseFloat($('timeout').value);
+  const refresh = $('refresh').checked;
+  const btn = $('queryBtn'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> 查询中';
+  $('resultHead').innerHTML = '';
+  $('result').textContent = `GET /v1/a/${d}?timeout=${t}${refresh ? '&refresh=true' : ''} ...`;
+  const t0 = performance.now();
+  try {
+    const r = await api(`/v1/a/${encodeURIComponent(d)}?timeout=${t}&refresh=${refresh}`);
+    const ms = (performance.now() - t0).toFixed(0);
+    $('resultHead').innerHTML = badgeFor(r) +
+      `<span class="pill">实际耗时 ${r.elapsed_seconds}s（浏览器 ${ms}ms）</span>` +
+      (r.stale_age_seconds != null ? `<span class="pill" style="color:var(--warn)">陈旧年龄 ${r.stale_age_seconds}s</span>` : '') +
+      (r.ttl_remaining_seconds != null ? `<span class="pill">TTL 剩余 ${r.ttl_remaining_seconds}s</span>` : '');
+    $('result').textContent = JSON.stringify(r, null, 2);
+    $('result').classList.remove('flash'); void $('result').offsetWidth; $('result').classList.add('flash');
+    loadCache();
+  } catch (e) {
+    $('resultHead').innerHTML = `<span class="badge b-error">请求失败</span>`;
+    $('result').textContent = String(e);
+  } finally {
+    btn.disabled = false; btn.textContent = '查询 A 记录';
+  }
+}
+
+async function checkHealth() {
+  try {
+    const p = await api('/healthz');
+    $('proxyHealth').textContent = '代理 /healthz ✓'; $('proxyHealth').className = 'pill ok';
+  } catch { $('proxyHealth').textContent = '代理不可达'; $('proxyHealth').className = 'pill bad'; }
+  try {
+    const a = await api('/admin/auth/state');
+    $('authHealth').textContent = `权威端 ✓（${a.domains.length} 域，收包 ${a.stats.queries_received}）`;
+    $('authHealth').className = 'pill ok';
+  } catch { $('authHealth').textContent = '权威端不可达'; $('authHealth').className = 'pill bad'; }
+}
+
+async function loadCache() {
+  try {
+    const c = await api('/admin/cache');
+    const rows = c.entries.map(e => `<tr>
+      <td class="mono">${e.domain}</td><td class="mono">${e.addresses.join(', ')}</td>
+      <td>${e.ttl}</td><td>${e.age_seconds}</td><td>${e.ttl_remaining_seconds}</td>
+      <td>${e.expired ? `<span style="color:var(--warn)">已过期 ${e.stale_age_seconds}s</span>` : '新鲜'}</td>
+      <td class="mono">${c.epochs[e.domain] ?? 0}</td></tr>`).join('');
+    $('cacheTable').innerHTML = `<table><thead><tr><th>域名</th><th>地址</th><th>TTL</th><th>年龄s</th><th>剩余TTL</th><th>状态</th><th>撤名纪元</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan=7 class="hint">缓存为空</td></tr>'}</tbody></table>`;
+    const s = c.stats || {};
+    const items = [
+      ['查询总数', s.http_queries], ['缓存命中', s.cache_hits], ['权威应答', s.authoritative_answers],
+      ['超时回退', s.stale_fallbacks], ['调用超时', s.call_timeouts], ['NXDOMAIN', s.nxdomains],
+      ['围栏丢弃', s.fenced_drops], ['超时后晚到刷新', s.late_cache_refreshes],
+      ['等待中被围栏', s.fenced_while_waiting], ['在途DNS', c.pending_dns_queries],
+    ];
+    $('statsGrid').innerHTML = items.map(([k, v]) => `<div class="stat"><b>${v ?? 0}</b><span>${k}</span></div>`).join('');
+  } catch (e) { $('cacheTable').innerHTML = `<div class="hint" style="color:var(--bad)">加载失败：${e}</div>`; }
+}
+
+async function loadAuth() {
+  try {
+    const a = await api('/admin/auth/state');
+    const st = a.stats;
+    const rows = a.domains.map(d => `<tr>
+      <td class="mono">${d.name}</td><td class="mono">${d.addresses.join(', ') || '—'}</td>
+      <td>${d.ttl}</td><td>${d.delay_seconds}</td>
+      <td>${d.revoked ? '<span style="color:var(--bad)">已撤名</span>' : '<span style="color:var(--ok)">在区</span>'}</td></tr>`).join('');
+    $('authTable').innerHTML = `<table><thead><tr><th>域名</th><th>A 记录</th><th>TTL</th><th>延迟s</th><th>状态</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan=5 class="hint">区为空</td></tr>'}</tbody></table>
+      <div class="hint">统计：收查询 ${st.queries_received} · 实际发回 ${st.responses_sent} · 延迟调度 ${st.delayed_scheduled} · 在途延迟包 ${st.delayed_in_flight} · 正答构建 ${st.positive_replies_built} · NXDOMAIN ${st.nxdomain_replies_built}</div>`;
+  } catch (e) { $('authTable').innerHTML = `<div class="hint" style="color:var(--bad)">加载失败：${e}</div>`; }
+}
+
+async function ctlUpsert() {
+  const name = $('ctlDomain').value.trim();
+  const ips = $('ctlIps').value.split(',').map(s => s.trim()).filter(Boolean);
+  const ttl = parseInt($('ctlTtl').value || '60', 10);
+  const delay = parseFloat($('ctlDelay').value || '0');
+  try {
+    const r = await api(`/admin/auth/domains/${encodeURIComponent(name)}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ addresses: ips, ttl, delay }),
+    });
+    log(`写入域名 ${name} → ${r.domain.addresses.join(', ')} ttl=${ttl} delay=${delay}s`, 'ok');
+    loadAuth();
+  } catch (e) { log('写入失败：' + e, 'bad'); }
+}
+async function ctlDelayOnly() {
+  const name = $('ctlDomain').value.trim();
+  const seconds = parseFloat($('ctlDelay').value || '0');
+  try { await api('/admin/auth/delay', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: name, seconds }) });
+    log(`已设置 ${name} 延迟 ${seconds}s`, 'info'); loadAuth();
+  } catch (e) { log('延迟设置失败：' + e, 'bad'); }
+}
+async function ctlRevokeCoordinated() {
+  const name = $('ctlDomain').value.trim();
+  try {
+    const r = await api(`/admin/revoke/${encodeURIComponent(name)}`, { method: 'POST' });
+    log(`协同撤名确认：${name} epoch=${r.epoch}（权威 webhook=${r.auth?.webhook?.delivered}），缓存已清、纪元围栏已建立`, 'warn');
+    loadCache(); loadAuth();
+  } catch (e) { log('协同撤名失败：' + e, 'bad'); }
+}
+async function ctlRevokeAuthOnly() {
+  const name = $('ctlDomain').value.trim();
+  try {
+    const r = await api(`/admin/auth/domains/${encodeURIComponent(name)}/revoke`, { method: 'POST' });
+    log(`仅权威端撤名 ${name}；webhook 投递=${r.webhook?.delivered}（若代理收到 webhook 也会建立围栏）`, 'warn');
+    loadCache(); loadAuth();
+  } catch (e) { log('权威撤名失败：' + e, 'bad'); }
+}
+
+// ---------------------------------------------------------------- scenarios
+async function scenarioSeed() {
+  log('🌱 初始化演示区（经代理透传到权威端）…', 'info');
+  const seeds = [
+    ['print.campus.local', ['10.20.0.11', '10.20.0.12'], 30, 0],
+    ['late.refresh.campus.local', ['10.30.0.7'], 1, 1.2],
+    ['concurrent.campus.local', ['10.40.0.9'], 60, 1.0],
+    ['revoke.inflight.campus.local', ['10.50.0.31'], 60, 2.2],
+  ];
+  for (const [d, ips, ttl, delay] of seeds) {
+    await api(`/admin/auth/domains/${d}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ addresses: ips, ttl, delay }) });
+    log(`  seed ${d} ${ips.join('/')} ttl=${ttl} delay=${delay}s`, 'dim');
+  }
+  await api('/admin/cache/revoke.inflight.campus.local', { method: 'DELETE' }).catch(() => {});
+  log('初始化完成', 'ok'); loadAuth(); loadCache();
+}
+
+async function scenarioNormal() {
+  await scenarioSeed();
+  log('① 首次查询 print.campus.local（权威端，无延迟）…', 'info');
+  let r = await api(`/v1/a/print.campus.local?timeout=2`);
+  log(`  结果 ${r.result}/${r.source} 地址=[${r.answers.join(', ')}] 耗时=${r.elapsed_seconds}s`, 'ok');
+  log('② 立即第二次查询（TTL=30 未过，应缓存命中，权威收包数不变）…', 'info');
+  const before = (await api('/admin/auth/state')).stats.queries_received;
+  r = await api(`/v1/a/print.campus.local?timeout=2`);
+  const after = (await api('/admin/auth/state')).stats.queries_received;
+  log(`  结果 ${r.result}/${r.source} 地址=[${r.answers.join(', ')}] TTL剩余=${r.ttl_remaining_seconds}s；权威收包 ${before}→${after}（差值应为 0）`, r.source === 'cache' && after === before ? 'ok' : 'bad');
+  loadCache();
+}
+
+async function scenarioStale() {
+  await scenarioSeed();
+  const d = 'late.refresh.campus.local';
+  log('① 预置：查询 ' + d + '（权威延迟 1.2s，TTL=1s）…', 'info');
+  let r = await api(`/v1/a/${d}?timeout=3`);
+  log(`  ${r.source} [${r.answers.join(',')}] 耗时=${r.elapsed_seconds}s`, 'ok');
+  log('② 等待 1.3s 让 TTL 过期…', 'dim'); await sleep(1300);
+  log('③ 以 0.4s 超时查询：权威 1.2s 才回 → 本次超时，应回退过期约 0.7s（≤30s）的地址…', 'info');
+  r = await api(`/v1/a/${d}?timeout=0.4`);
+  log(`  结果 ${r.result}/${r.source} 地址=[${r.answers.join(',')}] 陈旧年龄=${r.stale_age_seconds}s 耗时=${r.elapsed_seconds}s`, r.source === 'stale_fallback' ? 'warn' : 'bad');
+  log('④ 等待晚到的有效回包（约在查询后 1.2s）刷新缓存…', 'dim');
+  for (let i = 0; i < 30; i++) {
+    const c = await api('/admin/cache');
+    if ((c.stats.late_cache_refreshes || 0) >= 1) break;
+    await sleep(100);
+  }
+  const c = await api('/admin/cache');
+  const e = c.entries.find(x => x.domain === d);
+  log(`  缓存条目刷新后年龄=${e?.age_seconds}s TTL剩余=${e?.ttl_remaining_seconds}s；late_cache_refreshes=${c.stats.late_cache_refreshes}`, 'ok');
+  log('⑤ 再查询：缓存已被晚到回包刷新 → 应 cache 命中', 'info');
+  r = await api(`/v1/a/${d}?timeout=2`);
+  log(`  结果 ${r.result}/${r.source} 耗时=${r.elapsed_seconds}s`, r.source === 'cache' ? 'ok' : 'bad');
+  loadCache();
+}
+
+async function scenarioRevokeInFlight() {
+  await scenarioSeed();
+  const d = 'revoke.inflight.campus.local';
+  await api(`/admin/cache/${d}`, { method: 'DELETE' }).catch(() => {});
+  log('【撤名在途】t=0 发起查询：timeout=0.8s，权威端将延迟 2.2s 回旧地址 10.50.0.31', 'info');
+  const qP = api(`/v1/a/${d}?timeout=0.8`).then(r => ({ ok: true, r })).catch(e => ({ ok: false, e }));
+  await sleep(400);
+  const st = await api('/admin/auth/state');
+  const inflight = st.stats.delayed_in_flight;
+  log(`t≈0.4s 权威端在途延迟包=${inflight}（应 ≥1）；现在执行协同撤名…`, inflight >= 1 ? 'info' : 'warn');
+  const rev = await api(`/admin/revoke/${d}`, { method: 'POST' });
+  log(`t≈0.4s 撤名已确认：epoch=${rev.epoch}；代理纪元围栏生效`, 'warn');
+  const q = await qP;
+  if (q.ok) log(`t≈0.8s 原调用返回：${q.r.result}/${q.r.source} answers=[${q.r.answers.join(',') || '空'}]（应为 timeout 且无地址）`, q.r.result === 'timeout' ? 'ok' : 'bad');
+  else log('原调用异常：' + q.e, 'bad');
+  log('等待至 t≈3s，让 2.2s 的旧地址回包到达代理…', 'dim');
+  await sleep(2300);
+  const c = await api('/admin/cache');
+  const entry = c.entries.find(x => x.domain === d);
+  log(`旧回包到达后：缓存中${entry ? '仍存在！地址=' + entry.addresses : '无该域名条目（正确，已被围栏丢弃/撤名清除）'}；fenced_drops=${c.stats.fenced_drops}`, entry ? 'bad' : 'ok');
+  await api('/admin/auth/delay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ domain: d, seconds: 0 }) });
+  log('清除该域名延迟后发起新查询（权威端现已撤名 → NXDOMAIN）…', 'info');
+  const r = await api(`/v1/a/${d}?timeout=2`);
+  log(`新查询结果：${r.result}/${r.source} reason=${r.reason} answers=[${r.answers.join(',') || '空'}]`, r.result === 'nxdomain' ? 'ok' : 'bad');
+  loadCache(); loadAuth();
+}
+
+// init
+checkHealth(); loadCache(); loadAuth();
+setInterval(checkHealth, 8000);
+setInterval(() => { if (!$('log').dataset.running) { loadCache(); loadAuth(); } }, 5000);
+</script>
+</body>
+</html>

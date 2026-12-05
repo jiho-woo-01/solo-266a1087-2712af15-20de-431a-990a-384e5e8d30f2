@@ -1,0 +1,39 @@
+{
+  "default_delay_seconds": 0.0,
+  "domains": [
+    {
+      "name": "print.campus.local",
+      "addresses": ["10.20.0.11", "10.20.0.12"],
+      "ttl": 30
+    },
+    {
+      "name": "ttlshort.campus.local",
+      "addresses": ["10.20.0.99"],
+      "ttl": 2
+    },
+    {
+      "name": "slow.print.campus.local",
+      "addresses": ["10.20.0.21"],
+      "ttl": 10,
+      "delay_seconds": 1.8
+    },
+    {
+      "name": "late.refresh.campus.local",
+      "addresses": ["10.30.0.7"],
+      "ttl": 1,
+      "delay_seconds": 1.2
+    },
+    {
+      "name": "concurrent.campus.local",
+      "addresses": ["10.40.0.9"],
+      "ttl": 60,
+      "delay_seconds": 1.0
+    },
+    {
+      "name": "revoke.inflight.campus.local",
+      "addresses": ["10.50.0.31"],
+      "ttl": 60,
+      "delay_seconds": 2.2
+    }
+  ]
+}
